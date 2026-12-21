@@ -46,11 +46,11 @@ import {
 	writeManifest,
 	writePlan,
 } from './lib.ts'
+import { MAX_UPLOAD_BYTES } from './r2.ts'
 
 /**
- * Note on caching: Bun's S3 client cannot set per-object `Cache-Control`
- * (`S3Options` has no such field), so freshness is a zone concern — see the
- * skill's `reference/cdn-zone.md` for the Cache Rule to add.
+ * Note on caching: uploads set no per-object `Cache-Control`; freshness is a
+ * zone concern — see the skill's `reference/cdn-zone.md` for the Cache Rule to add.
  */
 
 async function main() {
@@ -96,14 +96,13 @@ async function preflight(args: Args) {
 		cdnBaseUrl: flagStr(args, 'cdn'),
 		prefix: flagStr(args, 'prefix'),
 	})
-	console.log(`endpoint  ${cfg.endpoint}`)
-	console.log(`bucket    ${cfg.bucket}`)
+	console.log(`account   ${cfg.accountId}`)
+	console.log(`bucket    ${cfg.bucket}${cfg.jurisdiction ? ` (jurisdiction ${cfg.jurisdiction})` : ''}`)
 	console.log(`cdn base  ${cfg.cdnBaseUrl}`)
 
 	const client = makeClient(cfg)
-	const listed = await client.list({ maxKeys: 3 })
-	const keys = listed.contents?.map(o => o.key) ?? []
-	console.log(`\n✓ bucket readable — ${listed.keyCount ?? keys.length} key(s) sampled`)
+	const keys = (await client.list('', 3)).map(o => o.key)
+	console.log(`\n✓ bucket readable — ${keys.length} key(s) sampled`)
 	for (const k of keys) console.log(`    ${k}`)
 
 	// Round-trip a throwaway object through the bucket and back over the CDN.
@@ -115,7 +114,7 @@ async function preflight(args: Args) {
 	const probeKey = `${cfg.prefix}/${slug}/.a2r-preflight.txt`
 	const probeUrl = buildUrl(cfg.cdnBaseUrl, probeKey)
 	const body = `a2r preflight ${slug}`
-	await client.write(probeKey, body, { type: 'text/plain' })
+	await client.put(probeKey, body, 'text/plain')
 	console.log(`\n✓ wrote probe ${probeKey}`)
 
 	const res = await fetch(probeUrl, { cache: 'no-store' })
@@ -311,23 +310,29 @@ async function upload(root: string, args: Args) {
 		return
 	}
 
+	// The REST API takes one PUT per object, at most 300 MB, with no multipart.
+	const oversized = targets.filter(f => f.size > MAX_UPLOAD_BYTES)
+	if (oversized.length) {
+		for (const f of oversized) console.error(`  ✗ ${f.path}: ${formatBytes(f.size)} is over the ${formatBytes(MAX_UPLOAD_BYTES)} upload limit`)
+		throw new Error(`${oversized.length} file(s) exceed the R2 REST upload limit; \`a2r mark keep\` them or move them by another route`)
+	}
+
 	const cfg = readR2Config({ bucket: plan.bucket, cdnBaseUrl: plan.cdnBaseUrl, prefix: plan.prefix })
 	const client = makeClient(cfg)
+	// One listing instead of a request per file: the R2 API allows 1200 requests per 300 s.
+	const existing = force ? new Map<string, number>() : new Map((await client.list(`${plan.prefix}/${plan.slug}/`)).map(o => [o.key, o.size]))
 
 	let done = 0
 	let uploadedBytes = 0
 	const entries = await pool(targets, concurrency, async (f): Promise<ManifestEntry> => {
 		const base = { path: f.path, ref: f.ref, key: f.key, url: f.url, size: f.size, contentType: f.contentType }
 		try {
-			if (!force) {
-				const existing = await client.stat(f.key).catch(() => null)
-				if (existing && existing.size === f.size) {
-					done++
-					return { ...base, status: 'skipped' }
-				}
+			if (existing.get(f.key) === f.size) {
+				done++
+				return { ...base, status: 'skipped' }
 			}
 			await retry(3, async () => {
-				await client.write(f.key, Bun.file(join(root, f.path)), { type: f.contentType })
+				await client.put(f.key, Bun.file(join(root, f.path)), f.contentType)
 			})
 			done++
 			uploadedBytes += f.size

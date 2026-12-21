@@ -183,3 +183,21 @@ test('reads the bucket from the environment and lets an override take precedence
 		expect(readPublicConfig({ bucket: 'other-assets' }).bucket).toBe('other-assets')
 	})
 })
+
+test('the authenticated config needs the account that owns the bucket, and no S3 key', () => {
+	const previous = { R2_ACCOUNT_ID: process.env.R2_ACCOUNT_ID, CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID }
+	delete process.env.R2_ACCOUNT_ID
+	delete process.env.CLOUDFLARE_ACCOUNT_ID
+	try {
+		withBucketEnv('example-assets', () => {
+			expect(() => readR2Config()).toThrow('missing R2_ACCOUNT_ID')
+			process.env.CLOUDFLARE_ACCOUNT_ID = 'acct'
+			expect(readR2Config()).toMatchObject({ accountId: 'acct', bucket: 'example-assets' })
+		})
+	} finally {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key]
+			else process.env[key] = value
+		}
+	}
+})

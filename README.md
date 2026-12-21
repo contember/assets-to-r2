@@ -31,7 +31,8 @@ git clone git@github.com:contember/assets-to-r2.git ~/.claude/skills/assets-to-r
 ```
 
 Claude picks it up automatically. Requires Bun — the CLI has no dependencies
-(it uses `Bun.S3Client`).
+(it calls Cloudflare's R2 REST API) — and a `bunx wrangler login` session: the
+token comes from `wrangler auth token`, so no R2 S3 key is needed.
 
 ## Use
 
@@ -73,11 +74,9 @@ Read from the environment; pass `--env-file .dev.vars` to load a dotenv file.
 
 | var | default |
 |---|---|
-| `R2_ACCESS_KEY_ID` | required |
-| `R2_SECRET_ACCESS_KEY` | required |
-| `R2_ENDPOINT` | required, or derive from `R2_ACCOUNT_ID` |
+| `R2_ACCOUNT_ID` | required, or `CLOUDFLARE_ACCOUNT_ID` |
 | `R2_BUCKET` | required, or pass `--bucket` |
-| `R2_REGION` | `auto` |
+| `R2_JURISDICTION` | only for a bucket in a jurisdiction (e.g. `eu`) |
 | `CDN_BASE_URL` | `https://cdn.nuasite.com` |
 | `CDN_ASSET_PREFIX` | `assets` |
 
@@ -92,8 +91,9 @@ cd scripts && bun test
 
 Covers the reference matcher's boundary cases (`a.jpg` vs `a.jpg.webp`, deeper
 path prefixes, foreign origins, extensionless assets, percent-encoding) and the
-classification rules. Run it after touching `lib.ts` — a matcher bug silently
-corrupts content files.
+classification rules, plus the R2 client against a fake of the REST API
+(pagination, missing keys, token refresh, 429). Run it after touching
+`lib.ts` — a matcher bug silently corrupts content files.
 
 ## Layout
 
@@ -101,7 +101,8 @@ corrupts content files.
 SKILL.md                      the workflow Claude follows
 scripts/a2r.ts                CLI: preflight, inventory, mark, upload, rewrite, verify, prune
 scripts/lib.ts                config, walking, ref matching, classification
-scripts/lib.test.ts           bun:test suite
+scripts/r2.ts                 R2 REST client on the wrangler OAuth token
+scripts/*.test.ts             bun:test suites
 reference/nuasite-image.md    the <Image> cdn-cgi contract and its failure modes
 reference/cdn-zone.md         bucket/key layout, caching, CORS
 reference/git-history.md      optional history rewrite to actually shrink .git
@@ -111,6 +112,9 @@ reference/git-history.md      optional history rewrite to actually shrink .git
 
 - `prune` does not shrink `.git` — the blobs stay in history. Shrinking it is a
   separate, invasive follow-up (`reference/git-history.md`).
-- Per-object `Cache-Control` is not set; Bun's S3 client cannot. Use a zone
-  Cache Rule (`reference/cdn-zone.md`).
+- Per-object `Cache-Control` is not set. Use a zone Cache Rule
+  (`reference/cdn-zone.md`).
+- One object is at most 300 MB (the REST API has no multipart), and R2's API
+  allows 1200 requests per 300 s per user; `upload` refuses larger files and
+  waits out a 429.
 - Fonts stay local by default — cross-origin fonts need CORS on the bucket.
