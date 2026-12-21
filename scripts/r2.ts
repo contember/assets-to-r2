@@ -11,6 +11,7 @@ export const MAX_UPLOAD_BYTES = 300 * 1024 * 1024
 const LIST_PAGE_SIZE = 1000
 const MAX_RATE_LIMITED_RETRIES = 10
 const MAX_RETRY_DELAY_MS = 300_000
+const MIN_RETRY_DELAY_MS = 1000
 const NO_SUCH_KEY = 10007
 /** What the API answers an expired or revoked token with. */
 const AUTH_FAILURE_CODES = new Set([9106, 10000])
@@ -32,7 +33,7 @@ export interface R2ClientOptions {
 	/** For buckets created in a jurisdiction (`eu`, `fedramp`); omit for the default one. */
 	jurisdiction?: string
 	apiBaseUrl?: string
-	/** Called once, and again after the API refused the token it returned. Defaults to `wrangler auth token`. */
+	/** Called once, and again after the API refused or failed to fetch the last one. Defaults to `wrangler auth token`. */
 	fetchToken?: () => Promise<string>
 }
 
@@ -45,8 +46,6 @@ export type R2Body = string | Uint8Array | Blob
 
 export interface R2Client {
 	put(key: string, body: R2Body, contentType: string): Promise<void>
-	/** The object's bytes, or null when the key does not exist. */
-	get(key: string): Promise<Uint8Array | null>
 	/** Every object under the prefix, or the first `limit` of them. */
 	list(prefix: string, limit?: number): Promise<R2Object[]>
 	delete(key: string): Promise<void>
@@ -70,11 +69,20 @@ export function createR2Client(options: R2ClientOptions): R2Client {
 	const bucketPath = `${apiBaseUrl}/accounts/${options.accountId}/r2/buckets/${options.bucket}/objects`
 	let token: Promise<string> | null = null
 
+	function currentToken(): Promise<string> {
+		token ??= fetchToken().catch((error: unknown) => {
+			// A failed fetch is not kept: the next request asks again.
+			token = null
+			throw error
+		})
+		return token
+	}
+
 	async function send(method: string, url: string, body?: R2Body, contentType?: string): Promise<Response> {
 		let refreshed = false
 		let rateLimited = 0
 		while (true) {
-			const used = (token ??= fetchToken())
+			const used = currentToken()
 			const headers = new Headers({ authorization: `Bearer ${await used}` })
 			if (options.jurisdiction) headers.set('cf-r2-jurisdiction', options.jurisdiction)
 			if (contentType) headers.set('content-type', contentType)
@@ -108,16 +116,6 @@ export function createR2Client(options: R2ClientOptions): R2Client {
 			assertSuccess(status, envelope, `upload ${key}`)
 		},
 
-		async get(key) {
-			try {
-				const response = await send('GET', objectUrl(bucketPath, key))
-				return new Uint8Array(await response.arrayBuffer())
-			} catch (error) {
-				if (error instanceof R2ApiError && error.status === 404 && error.codes.includes(NO_SUCH_KEY)) return null
-				throw error
-			}
-		},
-
 		async list(prefix, limit) {
 			const objects: R2Object[] = []
 			let cursor: string | undefined
@@ -129,6 +127,9 @@ export function createR2Client(options: R2ClientOptions): R2Client {
 				const { status, envelope } = await sendForEnvelope('GET', url.toString())
 				assertSuccess(status, envelope, `list ${prefix}`)
 				objects.push(...parseObjects(envelope.result))
+				if (envelope.resultInfo?.isTruncated && envelope.resultInfo.cursor === undefined) {
+					throw new Error(`R2 list ${prefix}: truncated page without a cursor`)
+				}
 				cursor = envelope.resultInfo?.isTruncated ? envelope.resultInfo.cursor : undefined
 			} while (cursor !== undefined && (limit === undefined || objects.length < limit))
 			return limit === undefined ? objects : objects.slice(0, limit)
@@ -137,7 +138,7 @@ export function createR2Client(options: R2ClientOptions): R2Client {
 		async delete(key) {
 			const { status, envelope } = await sendForEnvelope('DELETE', objectUrl(bucketPath, key))
 			// A missing key answers 200 with success: false; deleting it is done, as with S3.
-			if (envelope.errors.every(error => error.code === NO_SUCH_KEY)) return
+			if (envelope.errors.length > 0 && envelope.errors.every(error => error.code === NO_SUCH_KEY)) return
 			assertSuccess(status, envelope, `delete ${key}`)
 		},
 	}
@@ -145,7 +146,10 @@ export function createR2Client(options: R2ClientOptions): R2Client {
 
 /** Slashes stay literal in the path, as the API requires; everything else is percent-encoded. */
 function objectUrl(bucketPath: string, key: string): string {
-	return `${bucketPath}/${key.split('/').map(encodeURIComponent).join('/')}`
+	const segments = key.split('/')
+	// fetch resolves dot segments, which would point the request at another key or outside the bucket.
+	if (segments.some(segment => segment === '.' || segment === '..')) throw new Error(`R2 key with a "." or ".." segment: ${key}`)
+	return `${bucketPath}/${segments.map(encodeURIComponent).join('/')}`
 }
 
 function assertSuccess(status: number, envelope: Envelope, action: string): void {
@@ -155,10 +159,8 @@ function assertSuccess(status: number, envelope: Envelope, action: string): void
 
 async function readError(response: Response): Promise<R2ApiError> {
 	const text = await response.text()
-	if (!response.headers.get('content-type')?.includes('application/json')) {
-		return new R2ApiError(response.status, [], `R2 API ${response.status}: ${text.slice(0, 200)}`)
-	}
-	const { errors } = parseEnvelope(JSON.parse(text))
+	const errors = response.headers.get('content-type')?.includes('application/json') ? errorsOf(JSON.parse(text)) : undefined
+	if (errors === undefined) return new R2ApiError(response.status, [], `R2 API ${response.status}: ${text.slice(0, 200)}`)
 	return new R2ApiError(response.status, errors.map(error => error.code), `R2 API ${response.status}: ${describeErrors(errors)}`)
 }
 
@@ -171,7 +173,7 @@ function retryDelayMs(response: Response, attempt: number): number {
 	// `ratelimit: "<policy>";r=<remaining>;t=<seconds until the window resets>`
 	const reset = /;t=(\d+)/.exec(response.headers.get('ratelimit') ?? '')?.[1]
 	const seconds = Number(retryAfter ?? reset ?? 2 ** attempt)
-	return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS)
+	return Math.min(Math.max(seconds * 1000, MIN_RETRY_DELAY_MS), MAX_RETRY_DELAY_MS)
 }
 
 // ------------------------------------------------------------- parsing ---
@@ -180,14 +182,20 @@ function isRecord(value: unknown): value is { [key: string]: unknown } {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function parseEnvelope(value: unknown): Envelope {
-	if (!isRecord(value) || typeof value.success !== 'boolean' || !Array.isArray(value.errors)) {
-		throw new Error(`unexpected Cloudflare API response: ${JSON.stringify(value).slice(0, 200)}`)
-	}
-	const errors = value.errors.map((error): ApiError => {
+/** The error list of a Cloudflare API envelope, or undefined when the value is not one. */
+function errorsOf(value: unknown): ApiError[] | undefined {
+	if (!isRecord(value) || !Array.isArray(value.errors)) return undefined
+	return value.errors.map((error): ApiError => {
 		if (!isRecord(error) || typeof error.code !== 'number') throw new Error(`unexpected Cloudflare API error: ${JSON.stringify(error)}`)
 		return { code: error.code, message: typeof error.message === 'string' ? error.message : '' }
 	})
+}
+
+function parseEnvelope(value: unknown): Envelope {
+	const errors = errorsOf(value)
+	if (!isRecord(value) || typeof value.success !== 'boolean' || errors === undefined) {
+		throw new Error(`unexpected Cloudflare API response: ${JSON.stringify(value).slice(0, 200)}`)
+	}
 	// Absent on the last page of a listing.
 	const info = value.result_info
 	const resultInfo = isRecord(info)
@@ -211,17 +219,18 @@ function parseObjects(result: unknown): R2Object[] {
 
 // --------------------------------------------------------------- token ---
 
-/**
- * The token of the operator's `wrangler login` session (or of CLOUDFLARE_API_TOKEN when that is set);
- * wrangler refreshes an expired OAuth token itself.
- */
+/** Kept from wrangler so that it answers with the OAuth session rather than an API token or key set for another tool. */
+const API_CREDENTIAL_ENV = new Set(['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_API_KEY', 'CLOUDFLARE_EMAIL'])
+
+/** The token of the operator's `wrangler login` OAuth session; wrangler refreshes an expired one itself. */
 export async function readWranglerToken(): Promise<string> {
-	const proc = Bun.spawn([process.execPath, 'x', 'wrangler@4', 'auth', 'token', '--json'], { stdout: 'pipe', stderr: 'pipe' })
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !API_CREDENTIAL_ENV.has(name)))
+	const proc = Bun.spawn([process.execPath, 'x', 'wrangler@4', 'auth', 'token', '--json'], { stdout: 'pipe', stderr: 'pipe', env })
 	const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
 	if (exitCode !== 0) throw new Error(`\`wrangler auth token\` failed (exit ${exitCode}); sign in with \`bunx wrangler login\`.\n${stderr}`)
 	const parsed: unknown = JSON.parse(stdout)
-	if (!isRecord(parsed) || typeof parsed.token !== 'string' || parsed.token === '') {
-		throw new Error('`wrangler auth token --json` returned no token; sign in with `bunx wrangler login`.')
+	if (!isRecord(parsed) || parsed.type !== 'oauth' || typeof parsed.token !== 'string' || parsed.token === '') {
+		throw new Error('`wrangler auth token --json` returned no OAuth token; sign in with `bunx wrangler login`.')
 	}
 	return parsed.token
 }

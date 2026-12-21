@@ -300,6 +300,13 @@ async function upload(root: string, args: Args) {
 	const totalBytes = targets.reduce((n, f) => n + f.size, 0)
 	console.log(`${targets.length} file(s), ${formatBytes(totalBytes)} → ${plan.bucket} as ${plan.prefix}/${plan.slug}/…`)
 
+	// The REST API takes one PUT per object, at most 300 MB, with no multipart.
+	const oversized = targets.filter(f => f.size > MAX_UPLOAD_BYTES)
+	if (oversized.length) {
+		for (const f of oversized) console.error(`  ✗ ${f.path}: ${formatBytes(f.size)} is over the ${formatBytes(MAX_UPLOAD_BYTES)} upload limit`)
+		throw new Error(`${oversized.length} file(s) exceed the R2 REST upload limit; \`a2r mark keep\` them or move them by another route`)
+	}
+
 	if (dryRun) {
 		console.log('\n--dry-run: nothing uploaded. Sample of what would go up:\n')
 		for (const f of targets.slice(0, 15)) {
@@ -310,17 +317,11 @@ async function upload(root: string, args: Args) {
 		return
 	}
 
-	// The REST API takes one PUT per object, at most 300 MB, with no multipart.
-	const oversized = targets.filter(f => f.size > MAX_UPLOAD_BYTES)
-	if (oversized.length) {
-		for (const f of oversized) console.error(`  ✗ ${f.path}: ${formatBytes(f.size)} is over the ${formatBytes(MAX_UPLOAD_BYTES)} upload limit`)
-		throw new Error(`${oversized.length} file(s) exceed the R2 REST upload limit; \`a2r mark keep\` them or move them by another route`)
-	}
-
 	const cfg = readR2Config({ bucket: plan.bucket, cdnBaseUrl: plan.cdnBaseUrl, prefix: plan.prefix })
 	const client = makeClient(cfg)
 	// One listing instead of a request per file: the R2 API allows 1200 requests per 300 s.
-	const existing = force ? new Map<string, number>() : new Map((await client.list(`${plan.prefix}/${plan.slug}/`)).map(o => [o.key, o.size]))
+	const listed = force ? [] : await retry(3, () => client.list(`${plan.prefix}/${plan.slug}/`))
+	const existing = new Map(listed.map(o => [o.key, o.size]))
 
 	let done = 0
 	let uploadedBytes = 0

@@ -31,7 +31,6 @@ TTL. This is the better place for it anyway: the filenames are content-hashed,
 so `public, max-age=31536000, immutable` is appropriate and can be changed
 without re-uploading anything.
 
-
 ## Fonts and CORS
 
 Cross-origin fonts need `Access-Control-Allow-Origin` on the response. The

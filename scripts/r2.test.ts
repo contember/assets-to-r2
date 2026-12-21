@@ -9,6 +9,7 @@ const requests: string[] = []
 let validToken = 'token-1'
 let issuedToken = 'token-1'
 let tokenFetches = 0
+let failNextTokenFetch = false
 let rateLimitNext = 0
 let lastJurisdiction: string | null = null
 
@@ -32,6 +33,7 @@ const server = Bun.serve({
 		if (request.headers.get('authorization') !== `Bearer ${validToken}`) return envelope(400, null, [{ code: 9106, message: 'Authentication failed (status: 400)' }])
 		if (url.pathname === OBJECTS_PATH) {
 			const prefix = url.searchParams.get('prefix') ?? ''
+			if (prefix === 'broken/') return Response.json({ success: true, errors: [], result: [], result_info: { is_truncated: true } })
 			const perPage = Math.min(PAGE_SIZE, Number(url.searchParams.get('per_page')))
 			const keys = [...objects.keys()].filter(key => key.startsWith(prefix)).sort()
 			const start = Number(url.searchParams.get('cursor') ?? '0')
@@ -41,6 +43,7 @@ const server = Bun.serve({
 		}
 		const key = url.pathname.slice(`${OBJECTS_PATH}/`.length).split('/').map(decodeURIComponent).join('/')
 		if (key === 'forbidden.txt') return envelope(403, null, [{ code: 10003, message: 'Access denied' }])
+		if (key === 'odd.txt') return Response.json({ message: 'not an envelope' }, { status: 500 })
 		if (key === 'gateway.txt') return new Response('<html>Bad gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } })
 		if (request.method === 'PUT') {
 			objects.set(key, { body: new Uint8Array(await request.arrayBuffer()), contentType: request.headers.get('content-type') })
@@ -48,12 +51,11 @@ const server = Bun.serve({
 		}
 		if (request.method === 'DELETE') {
 			if (key === 'locked.txt') return envelope(200, null, [{ code: 10058, message: 'Object is locked' }])
+			if (key === 'silent.txt') return Response.json({ success: false, errors: [], result: null })
 			if (!objects.delete(key)) return envelope(200, null, [{ code: 10007, message: 'The specified key does not exist.' }])
 			return envelope(200, { key })
 		}
-		const object = objects.get(key)
-		if (!object) return envelope(404, null, [{ code: 10007, message: 'The specified key does not exist.' }])
-		return new Response(object.body, { headers: { 'content-type': object.contentType ?? 'application/octet-stream' } })
+		return envelope(405, null, [{ code: 10000, message: 'unexpected method in the fake' }])
 	},
 })
 
@@ -61,11 +63,17 @@ const client = createR2Client({
 	accountId: 'acct',
 	bucket: 'assets',
 	apiBaseUrl: `http://127.0.0.1:${server.port}/client/v4`,
-	fetchToken: async () => {
-		tokenFetches++
-		return issuedToken
-	},
+	fetchToken,
 })
+
+async function fetchToken(): Promise<string> {
+	tokenFetches++
+	if (failNextTokenFetch) {
+		failNextTokenFetch = false
+		throw new Error('not signed in')
+	}
+	return issuedToken
+}
 
 beforeEach(() => {
 	requests.length = 0
@@ -75,18 +83,27 @@ afterAll(() => {
 	server.stop(true)
 })
 
-test('uploads a file with its content type and reads it back, keys with reserved characters included', async () => {
+test('uploads a file with its content type, keys with reserved characters included', async () => {
 	await client.put('assets/demo/Příliš 50%+.jpg', new Blob([new Uint8Array([255, 216, 255])]), 'image/jpeg')
 	expect(requests.at(-1)).toBe(`PUT ${OBJECTS_PATH}/assets/demo/P%C5%99%C3%ADli%C5%A1%2050%25%2B.jpg`)
-	expect(objects.get('assets/demo/Příliš 50%+.jpg')?.contentType).toBe('image/jpeg')
-	expect(await client.get('assets/demo/Příliš 50%+.jpg')).toEqual(new Uint8Array([255, 216, 255]))
+	expect(objects.get('assets/demo/Příliš 50%+.jpg')).toEqual({ body: new Uint8Array([255, 216, 255]), contentType: 'image/jpeg' })
 	expect(lastJurisdiction).toBeNull()
 })
 
-test('a missing key reads as null; any other failure is thrown', async () => {
-	expect(await client.get('assets/demo/missing.jpg')).toBeNull()
-	await expect(client.get('forbidden.txt')).rejects.toThrow('[10003] Access denied')
-	await expect(client.get('gateway.txt')).rejects.toThrow('R2 API 502')
+test('a failed request is thrown with what the API said', async () => {
+	await expect(client.put('forbidden.txt', 'x', 'text/plain')).rejects.toThrow('[10003] Access denied')
+	await expect(client.put('gateway.txt', 'x', 'text/plain')).rejects.toThrow('R2 API 502: <html>Bad gateway</html>')
+	await expect(client.put('odd.txt', 'x', 'text/plain')).rejects.toThrow('R2 API 500')
+})
+
+test('a key with a dot segment is refused before any request', async () => {
+	await expect(client.put('assets/demo/../other/a.jpg', 'x', 'image/jpeg')).rejects.toThrow('"." or ".." segment')
+	await expect(client.delete('assets/./a.jpg')).rejects.toThrow('"." or ".." segment')
+	expect(requests).toHaveLength(0)
+})
+
+test('a truncated listing without a cursor fails instead of looking complete', async () => {
+	await expect(client.list('broken/')).rejects.toThrow('truncated page without a cursor')
 })
 
 test('lists every object under the prefix across pages, or only the first few', async () => {
@@ -100,29 +117,35 @@ test('lists every object under the prefix across pages, or only the first few', 
 test('deleting a missing key succeeds; a refused delete throws despite the 200', async () => {
 	await client.delete('assets/demo/never-there.jpg')
 	await expect(client.delete('locked.txt')).rejects.toThrow('[10058] Object is locked')
+	await expect(client.delete('silent.txt')).rejects.toThrow('R2 delete silent.txt failed')
 })
 
 test('a refused token is fetched again once, by one request for all that saw it', async () => {
 	await client.put('assets/auth/1.txt', 'x', 'text/plain')
 	const before = tokenFetches
 	validToken = issuedToken = 'token-2'
-	expect(await Promise.all([client.get('assets/auth/1.txt'), client.get('assets/auth/1.txt')])).toEqual([
-		new TextEncoder().encode('x'),
-		new TextEncoder().encode('x'),
-	])
+	const listed = [{ key: 'assets/auth/1.txt', size: 1 }]
+	expect(await Promise.all([client.list('assets/auth/'), client.list('assets/auth/')])).toEqual([listed, listed])
 	expect(tokenFetches).toBe(before + 1)
+})
+
+test('a failed token fetch is not kept: the next request asks again', async () => {
+	const other = createR2Client({ accountId: 'acct', bucket: 'assets', apiBaseUrl: `http://127.0.0.1:${server.port}/client/v4`, fetchToken })
+	failNextTokenFetch = true
+	await expect(other.list('assets/auth/')).rejects.toThrow('not signed in')
+	expect(await other.list('assets/auth/')).toEqual([{ key: 'assets/auth/1.txt', size: 1 }])
 })
 
 test('a token still refused after a fresh one fails the request', async () => {
 	validToken = 'token-3'
-	await expect(client.get('assets/auth/1.txt')).rejects.toThrow('[9106] Authentication failed')
+	await expect(client.list('assets/auth/')).rejects.toThrow('[9106] Authentication failed')
 	validToken = 'token-2'
 })
 
 test('a rate-limited request waits and is sent again', async () => {
-	rateLimitNext = 2
+	rateLimitNext = 1
 	await client.put('assets/limit/1.txt', 'x', 'text/plain')
-	expect(requests.filter(request => request === `PUT ${OBJECTS_PATH}/assets/limit/1.txt`)).toHaveLength(3)
+	expect(requests.filter(request => request === `PUT ${OBJECTS_PATH}/assets/limit/1.txt`)).toHaveLength(2)
 	expect(objects.has('assets/limit/1.txt')).toBe(true)
 })
 
