@@ -63,8 +63,9 @@ not optional. Details and the two failure modes worth knowing:
   clean `git status` to review afterwards.
 - A Cloudflare login: `bunx wrangler login` (OAuth). The CLI takes its token
   from `wrangler auth token`, so no R2 S3 key is created or stored. Upload
-  needs write access to the bucket's account. `CLOUDFLARE_API_TOKEN` and other
-  API credentials in the environment are ignored: only the OAuth session is used.
+  needs write access to the bucket's account. Only the OAuth session is used:
+  API credentials in the environment are not passed to wrangler, and one in the
+  project's `.env` (which wrangler reads itself) stops the CLI with an error.
 - The account and bucket in the environment (below):
 
 ```

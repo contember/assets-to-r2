@@ -220,7 +220,7 @@ function parseObjects(result: unknown): R2Object[] {
 // --------------------------------------------------------------- token ---
 
 /** Kept from wrangler so that it answers with the OAuth session rather than an API token or key set for another tool. */
-const API_CREDENTIAL_ENV = new Set(['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_API_KEY', 'CLOUDFLARE_EMAIL'])
+const API_CREDENTIAL_ENV = new Set(['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_API_KEY', 'CLOUDFLARE_EMAIL', 'CF_API_TOKEN', 'CF_API_KEY', 'CF_EMAIL'])
 
 /** The token of the operator's `wrangler login` OAuth session; wrangler refreshes an expired one itself. */
 export async function readWranglerToken(): Promise<string> {
@@ -229,8 +229,13 @@ export async function readWranglerToken(): Promise<string> {
 	const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
 	if (exitCode !== 0) throw new Error(`\`wrangler auth token\` failed (exit ${exitCode}); sign in with \`bunx wrangler login\`.\n${stderr}`)
 	const parsed: unknown = JSON.parse(stdout)
-	if (!isRecord(parsed) || parsed.type !== 'oauth' || typeof parsed.token !== 'string' || parsed.token === '') {
-		throw new Error('`wrangler auth token --json` returned no OAuth token; sign in with `bunx wrangler login`.')
+	if (!isRecord(parsed) || typeof parsed.token !== 'string' || parsed.token === '') {
+		throw new Error('`wrangler auth token --json` returned no token; sign in with `bunx wrangler login`.')
+	}
+	if (parsed.type !== 'oauth') {
+		throw new Error(
+			`wrangler answered with an ${String(parsed.type)}, not the OAuth session: remove the Cloudflare API credential from ${process.cwd()}/.env, which wrangler reads itself.`,
+		)
 	}
 	return parsed.token
 }
