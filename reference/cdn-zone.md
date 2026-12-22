@@ -25,16 +25,11 @@ unbound zone means a 404 for every asset after the rewrite.
 
 ## Caching
 
-`a2r upload` does not set per-object `Cache-Control`: Bun's `S3Options` has no
-such field, so the S3 client cannot attach the header. Set caching at the zone
+`a2r upload` does not set per-object `Cache-Control`. Set caching at the zone
 instead — a Cache Rule matching `/assets/*` with a long edge TTL and browser
 TTL. This is the better place for it anyway: the filenames are content-hashed,
 so `public, max-age=31536000, immutable` is appropriate and can be changed
 without re-uploading anything.
-
-If per-object metadata is genuinely required, `wrangler r2 object put
-<bucket>/<key> --file <path> --cache-control '…' --remote` sets it — but it is
-one HTTP request per object, far too slow for a bulk migration.
 
 ## Fonts and CORS
 
@@ -47,5 +42,5 @@ want fonts on the CDN, add the CORS policy to the bucket first and verify a real
 ## Read-only
 
 Nothing in this flow gives the website write access to the bucket. Uploads run
-from an operator machine or CI with the R2 keys; the site only ever fetches over
+from an operator machine with the operator's Cloudflare login; the site only ever fetches over
 HTTPS. Keep the website's access read-only.

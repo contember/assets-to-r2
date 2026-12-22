@@ -58,25 +58,28 @@ not optional. Details and the two failure modes worth knowing:
 
 ### 0. Preconditions
 
-- Bun (the CLI uses `Bun.S3Client`, zero dependencies).
+- Bun (the CLI calls Cloudflare's R2 REST API, zero dependencies).
 - The repo is committed and clean — `prune` deletes files, so the user wants a
   clean `git status` to review afterwards.
-- R2 credentials in the environment (below). Read them from env; never inline a
-  secret into a command or a file.
+- A Cloudflare login: `bunx wrangler login` (OAuth). The CLI takes its token
+  from `wrangler auth token`, so no R2 S3 key is created or stored. Upload
+  needs write access to the bucket's account. Only the OAuth session is used:
+  API credentials in the environment are not passed to wrangler, and one in the
+  project's `.env` (which wrangler reads itself) stops the CLI with an error.
+- The account and bucket in the environment (below):
 
 ```
-R2_ACCESS_KEY_ID          required
-R2_SECRET_ACCESS_KEY      required
-R2_ENDPOINT               required, or R2_ACCOUNT_ID to derive it
+R2_ACCOUNT_ID             required, or CLOUDFLARE_ACCOUNT_ID; the account owning the bucket
 R2_BUCKET                 required, or pass --bucket; must be served by the CDN
-R2_REGION                 default auto
+R2_JURISDICTION           only for a bucket created in a jurisdiction (e.g. eu)
 CDN_BASE_URL              default https://cdn.nuasite.com
 CDN_ASSET_PREFIX          default assets
 ```
 
 Pass `--env-file .dev.vars` (or `--env-file .env`) to load a dotenv file instead
-of exporting them. If credentials are missing, **stop and ask the user** — do
-not invent a bucket or hunt for keys in the repo.
+of exporting them. If the account or bucket is missing, or `wrangler auth token`
+fails, **stop and ask the user** — do not invent a bucket or hunt for keys in
+the repo.
 
 Then prove the plumbing before touching anything:
 
@@ -150,8 +153,15 @@ re-run resumes a partial upload. Failures are recorded and the command exits
 non-zero — re-run it until clean, and **do not proceed to rewrite with failed
 entries**. Results go to `.a2r/manifest.json`.
 
-Per-object `Cache-Control` is not set — Bun's S3 client cannot. Caching belongs
-to a zone Cache Rule; see `reference/cdn-zone.md`.
+Per-object `Cache-Control` is not set. Caching belongs to a zone Cache Rule;
+see `reference/cdn-zone.md`.
+
+The REST API takes one request per object, at most 300 MB each (no multipart);
+upload refuses a plan with a larger file before sending anything — `mark keep`
+it or move it another way. R2's API allows 1200 requests per 300 s per user, so
+a sustained upload is capped at about 4 files/s (about 4 MB/s with ~1 MB
+photos); the client waits out a 429 and goes on. A slower uplink is the
+bottleneck before the limit is.
 
 ### 4. Rewrite references
 

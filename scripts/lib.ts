@@ -2,10 +2,10 @@
  * Shared plumbing for the assets-to-r2 skill: config, repo walking, reference
  * scanning, classification heuristics, and plan/manifest persistence.
  */
-import { S3Client } from 'bun'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
+import { createR2Client, type R2Client } from './r2.ts'
 
 export const STATE_DIR = '.a2r'
 export const PLAN_FILE = 'plan.json'
@@ -75,11 +75,10 @@ export interface Manifest {
 // ---------------------------------------------------------------- config ---
 
 export interface R2Config {
-	accessKeyId: string
-	secretAccessKey: string
+	accountId: string
 	bucket: string
-	region: string
-	endpoint: string
+	/** Set for a bucket created in a jurisdiction (`eu`, `fedramp`). */
+	jurisdiction: string | undefined
 	cdnBaseUrl: string
 	prefix: string
 }
@@ -110,29 +109,14 @@ export async function loadEnvFile(path: string): Promise<void> {
 
 export function readR2Config(overrides: { bucket?: string; cdnBaseUrl?: string; prefix?: string } = {}): R2Config {
 	const publicConfig = readPublicConfig(overrides)
-	const env = process.env
-	const accountId = env.R2_ACCOUNT_ID ?? env.CLOUDFLARE_ACCOUNT_ID
-	const endpoint = env.R2_ENDPOINT ??
-		(accountId ? `https://${accountId}.r2.cloudflarestorage.com` : undefined)
-
-	const missing: string[] = []
-	if (!env.R2_ACCESS_KEY_ID) missing.push('R2_ACCESS_KEY_ID')
-	if (!env.R2_SECRET_ACCESS_KEY) missing.push('R2_SECRET_ACCESS_KEY')
-	if (!endpoint) missing.push('R2_ENDPOINT (or R2_ACCOUNT_ID)')
-	if (missing.length) {
+	const accountId = process.env.R2_ACCOUNT_ID ?? process.env.CLOUDFLARE_ACCOUNT_ID
+	if (!accountId) {
 		throw new Error(
-			`missing R2 credentials in env: ${missing.join(', ')}\n` +
-				`Set them in the shell, or point --env-file at a dotenv file (.env / .dev.vars).`,
+			'missing R2_ACCOUNT_ID (or CLOUDFLARE_ACCOUNT_ID): the Cloudflare account that owns the bucket.\n' +
+				'Set it in the shell, or point --env-file at a dotenv file (.env / .dev.vars).',
 		)
 	}
-
-	return {
-		...publicConfig,
-		accessKeyId: env.R2_ACCESS_KEY_ID!,
-		secretAccessKey: env.R2_SECRET_ACCESS_KEY!,
-		region: env.R2_REGION ?? 'auto',
-		endpoint: endpoint!,
-	}
+	return { ...publicConfig, accountId, jurisdiction: process.env.R2_JURISDICTION || undefined }
 }
 
 /** Config values that don't require credentials — used by inventory/rewrite/dry runs. */
@@ -147,14 +131,8 @@ export function readPublicConfig(overrides: { bucket?: string; cdnBaseUrl?: stri
 	}
 }
 
-export function makeClient(cfg: R2Config): S3Client {
-	return new S3Client({
-		accessKeyId: cfg.accessKeyId,
-		secretAccessKey: cfg.secretAccessKey,
-		bucket: cfg.bucket,
-		region: cfg.region,
-		endpoint: cfg.endpoint,
-	})
+export function makeClient(cfg: R2Config): R2Client {
+	return createR2Client({ accountId: cfg.accountId, bucket: cfg.bucket, jurisdiction: cfg.jurisdiction })
 }
 
 // ------------------------------------------------------------------ util ---
